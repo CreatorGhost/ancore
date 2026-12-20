@@ -4,6 +4,7 @@
 //! the ingestion worker can resume from the correct position after a restart.
 
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
@@ -28,6 +29,10 @@ pub trait CheckpointStore: Send + Sync {
 
     /// Persist (upsert) a checkpoint.
     async fn save(&self, checkpoint: &Checkpoint) -> anyhow::Result<()>;
+
+    /// Record a successful poll that did not advance the cursor, so a quiet
+    /// chain is not reported as a stale cursor. No-op if `stream` has no row.
+    async fn touch(&self, stream: &str) -> anyhow::Result<()>;
 }
 
 // ── Postgres implementation ───────────────────────────────────────────────────
@@ -52,6 +57,10 @@ impl CheckpointStore for PostgresCheckpointStore {
 
     async fn save(&self, checkpoint: &Checkpoint) -> anyhow::Result<()> {
         save(&self.pool, checkpoint).await
+    }
+
+    async fn touch(&self, stream: &str) -> anyhow::Result<()> {
+        touch(&self.pool, stream).await
     }
 }
 
@@ -106,12 +115,25 @@ pub async fn save(db: &PgPool, checkpoint: &Checkpoint) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refresh `updated_at` for `stream` without moving its cursor.
+pub async fn touch(db: &PgPool, stream: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE ingest_checkpoints SET updated_at = NOW() WHERE stream = $1")
+        .bind(stream)
+        .execute(db)
+        .await
+        .context("touch checkpoint")?;
+
+    Ok(())
+}
+
 // ── In-memory stub (used in unit tests) ──────────────────────────────────────
 
 /// A simple in-memory checkpoint store for unit testing without a real DB.
+///
+/// Mirrors the `ingest_checkpoints` row: the cursor plus its `updated_at`.
 #[derive(Debug, Default)]
 pub struct MemoryCheckpointStore {
-    inner: std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    inner: std::sync::Mutex<std::collections::HashMap<String, (u32, DateTime<Utc>)>>,
 }
 
 impl MemoryCheckpointStore {
@@ -120,7 +142,7 @@ impl MemoryCheckpointStore {
             .lock()
             .expect("memory checkpoint store lock poisoned")
             .get(stream)
-            .map(|&seq| Checkpoint {
+            .map(|&(seq, _)| Checkpoint {
                 stream: stream.to_owned(),
                 last_ledger_seq: seq,
             })
@@ -130,7 +152,35 @@ impl MemoryCheckpointStore {
         self.inner
             .lock()
             .expect("memory checkpoint store lock poisoned")
-            .insert(checkpoint.stream.clone(), checkpoint.last_ledger_seq);
+            .insert(
+                checkpoint.stream.clone(),
+                (checkpoint.last_ledger_seq, Utc::now()),
+            );
+    }
+
+    /// `updated_at` of `stream`, as the Postgres store would report it.
+    pub fn updated_at_sync(&self, stream: &str) -> Option<DateTime<Utc>> {
+        self.inner
+            .lock()
+            .expect("memory checkpoint store lock poisoned")
+            .get(stream)
+            .map(|&(_, updated_at)| updated_at)
+    }
+
+    /// Overwrite `updated_at` of an existing `stream` (to simulate elapsed time in tests).
+    pub fn set_updated_at_sync(&self, stream: &str, updated_at: DateTime<Utc>) {
+        if let Some(entry) = self
+            .inner
+            .lock()
+            .expect("memory checkpoint store lock poisoned")
+            .get_mut(stream)
+        {
+            entry.1 = updated_at;
+        }
+    }
+
+    pub fn touch_sync(&self, stream: &str) {
+        self.set_updated_at_sync(stream, Utc::now());
     }
 }
 
@@ -142,6 +192,11 @@ impl CheckpointStore for MemoryCheckpointStore {
 
     async fn save(&self, checkpoint: &Checkpoint) -> anyhow::Result<()> {
         self.save_sync(checkpoint);
+        Ok(())
+    }
+
+    async fn touch(&self, stream: &str) -> anyhow::Result<()> {
+        self.touch_sync(stream);
         Ok(())
     }
 }
@@ -209,6 +264,29 @@ mod tests {
         store.save(&cp).await.unwrap();
         let loaded = store.load("main").await.unwrap().unwrap();
         assert_eq!(loaded, cp);
+    }
+
+    #[tokio::test]
+    async fn memory_store_touch_refreshes_updated_at_without_moving_cursor() {
+        let store = MemoryCheckpointStore::default();
+        store.save_sync(&Checkpoint {
+            stream: "main".into(),
+            last_ledger_seq: 7,
+        });
+        let long_ago = Utc::now() - chrono::Duration::seconds(600);
+        store.set_updated_at_sync("main", long_ago);
+
+        store.touch("main").await.unwrap();
+
+        assert!(store.updated_at_sync("main").unwrap() > long_ago);
+        assert_eq!(store.load_sync("main").unwrap().last_ledger_seq, 7);
+    }
+
+    #[tokio::test]
+    async fn memory_store_touch_without_checkpoint_is_noop() {
+        let store = MemoryCheckpointStore::default();
+        store.touch("main").await.unwrap();
+        assert!(store.load_sync("main").is_none());
     }
 
     #[test]

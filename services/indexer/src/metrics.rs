@@ -17,16 +17,37 @@ pub struct CursorMetrics {
     pub stream: String,
     /// Last ledger sequence successfully processed.
     pub last_ledger_seq: i64,
-    /// Timestamp when the cursor was last updated.
+    /// Last successful poll of the stream, whether or not the cursor advanced.
     pub last_updated_at: DateTime<Utc>,
-    /// Seconds since the cursor was last updated.
+    /// Seconds since the last successful poll.
     pub staleness_seconds: i64,
     /// Whether the cursor is considered stale based on threshold.
     pub is_stale: bool,
 }
 
+impl CursorMetrics {
+    /// Build the metrics for one stream as observed at `now`.
+    pub fn observed_at(
+        stream: String,
+        last_ledger_seq: i64,
+        last_updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let staleness_seconds = (now - last_updated_at).num_seconds();
+        Self {
+            stream,
+            last_ledger_seq,
+            last_updated_at,
+            staleness_seconds,
+            is_stale: staleness_seconds > CURSOR_STALE_THRESHOLD_SECONDS,
+        }
+    }
+}
+
 /// Threshold in seconds after which a cursor is considered stale.
-/// Default: 5 minutes (60 ledgers at 5s per ledger).
+/// Default: 5 minutes (60 ledgers at 5s per ledger). The worker refreshes
+/// `updated_at` on every successful poll, so only a stalled or failing
+/// worker crosses it; a quiet chain with no new events does not.
 pub const CURSOR_STALE_THRESHOLD_SECONDS: i64 = 300;
 
 /// Prometheus metric name for checkpoint ingest latency.
@@ -116,16 +137,12 @@ pub async fn get_cursor_metrics(db: &PgPool) -> Result<Vec<CursorMetrics>> {
         let last_ledger_seq: i64 = row.try_get("last_ledger_seq")?;
         let last_updated_at: DateTime<Utc> = row.try_get("updated_at")?;
 
-        let staleness_seconds = (now - last_updated_at).num_seconds();
-        let is_stale = staleness_seconds > CURSOR_STALE_THRESHOLD_SECONDS;
-
-        metrics.push(CursorMetrics {
+        metrics.push(CursorMetrics::observed_at(
             stream,
             last_ledger_seq,
             last_updated_at,
-            staleness_seconds,
-            is_stale,
-        });
+            now,
+        ));
     }
 
     Ok(metrics)
@@ -155,16 +172,12 @@ pub async fn get_cursor_metrics_for_stream(
     let last_ledger_seq: i64 = row.try_get("last_ledger_seq")?;
     let last_updated_at: DateTime<Utc> = row.try_get("updated_at")?;
 
-    let staleness_seconds = (now - last_updated_at).num_seconds();
-    let is_stale = staleness_seconds > CURSOR_STALE_THRESHOLD_SECONDS;
-
-    Ok(Some(CursorMetrics {
+    Ok(Some(CursorMetrics::observed_at(
         stream,
         last_ledger_seq,
         last_updated_at,
-        staleness_seconds,
-        is_stale,
-    }))
+        now,
+    )))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -208,6 +221,19 @@ mod tests {
 
         assert!(!is_stale);
         assert_eq!(staleness_seconds, CURSOR_STALE_THRESHOLD_SECONDS);
+    }
+
+    #[test]
+    fn observed_at_flags_only_updates_older_than_threshold() {
+        let now = Utc::now();
+        let at = |age: i64| {
+            CursorMetrics::observed_at("main".into(), 1, now - Duration::seconds(age), now)
+        };
+
+        assert!(!at(0).is_stale);
+        assert!(!at(CURSOR_STALE_THRESHOLD_SECONDS).is_stale);
+        assert!(at(CURSOR_STALE_THRESHOLD_SECONDS + 1).is_stale);
+        assert_eq!(at(42).staleness_seconds, 42);
     }
 
     #[test]

@@ -891,9 +891,11 @@ components:
         last_updated_at:
           type: string
           format: date-time
+          description: Last successful poll of the stream, even one that found no new events.
         staleness_seconds:
           type: integer
           format: int64
+          description: Seconds since last_updated_at.
         is_stale:
           type: boolean
           description: True when staleness exceeds the 300s threshold.

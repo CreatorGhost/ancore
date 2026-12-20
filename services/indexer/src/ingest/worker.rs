@@ -174,6 +174,7 @@ where
 
         if raw_events.is_empty() {
             debug!(stream = %self.config.stream, "no new events");
+            self.touch_checkpoint().await?;
             return Ok(stats);
         }
 
@@ -263,12 +264,23 @@ where
                 max_ledger,
                 "batch committed"
             );
+        } else {
+            self.touch_checkpoint().await?;
         }
 
         let secs = batch_started.elapsed().as_secs_f64().max(1e-6);
         metrics::record_ingest_metrics(stats.fetched as f64 / secs, stats.fetched as i64, secs);
 
         Ok(stats)
+    }
+
+    /// Mark a successful poll that left the cursor where it was, so cursor
+    /// staleness tracks whether ingest is alive rather than how busy the chain is.
+    async fn touch_checkpoint(&self) -> anyhow::Result<()> {
+        self.checkpoint
+            .touch(&self.config.stream)
+            .await
+            .context("touch checkpoint")
     }
 
     /// Current checkpoint (for inspection / testing).
@@ -474,5 +486,74 @@ mod tests {
             worker.current_checkpoint().await.unwrap().last_ledger_seq,
             5
         );
+    }
+
+    /// Seed a worker whose checkpoint was last written `age_secs` ago.
+    fn worker_with_old_checkpoint(
+        source: VecSource,
+        age_secs: i64,
+    ) -> IngestWorker<VecSource, MemorySink> {
+        let worker = IngestWorker::new(WorkerConfig::default(), source, MemorySink::default())
+            .with_initial_checkpoint(Checkpoint {
+                stream: "main".into(),
+                last_ledger_seq: 5,
+            });
+        worker
+            .checkpoint
+            .set_updated_at_sync("main", Utc::now() - chrono::Duration::seconds(age_secs));
+        worker
+    }
+
+    fn cursor_metrics(worker: &IngestWorker<VecSource, MemorySink>) -> metrics::CursorMetrics {
+        let updated_at = worker.checkpoint.updated_at_sync("main").unwrap();
+        metrics::CursorMetrics::observed_at("main".into(), 5, updated_at, Utc::now())
+    }
+
+    #[tokio::test]
+    async fn empty_poll_after_quiet_period_is_not_stale() {
+        let quiet = metrics::CURSOR_STALE_THRESHOLD_SECONDS + 100;
+        let mut worker = worker_with_old_checkpoint(VecSource::new(vec![]), quiet);
+        assert!(
+            cursor_metrics(&worker).is_stale,
+            "precondition: no poll yet"
+        );
+
+        worker.run_once().await.unwrap();
+
+        let cursor = cursor_metrics(&worker);
+        assert!(!cursor.is_stale);
+        assert!(cursor.staleness_seconds < quiet);
+        assert_eq!(crate::api::metrics::overall_status(&[cursor]), "ok");
+        assert_eq!(
+            worker.current_checkpoint().await.unwrap().last_ledger_seq,
+            5
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_with_only_already_seen_events_is_not_stale() {
+        let quiet = metrics::CURSOR_STALE_THRESHOLD_SECONDS + 100;
+        let mut worker =
+            worker_with_old_checkpoint(VecSource::new(vec![raw(4, "transfer")]), quiet);
+
+        let stats = worker.run_once().await.unwrap();
+
+        assert_eq!(stats.skipped, 1);
+        assert!(!cursor_metrics(&worker).is_stale);
+    }
+
+    #[tokio::test]
+    async fn failed_poll_does_not_refresh_staleness() {
+        let mut bad = raw(10, "transfer");
+        bad.tx_hash = String::new();
+        let quiet = metrics::CURSOR_STALE_THRESHOLD_SECONDS + 100;
+        let mut worker = worker_with_old_checkpoint(VecSource::new(vec![bad]), quiet)
+            .with_dead_letter_store(FailingDeadLetterStore);
+
+        assert!(worker.run_once().await.is_err());
+
+        let updated_at = worker.checkpoint.updated_at_sync("main").unwrap();
+        let cursor = metrics::CursorMetrics::observed_at("main".into(), 5, updated_at, Utc::now());
+        assert!(cursor.is_stale);
     }
 }
