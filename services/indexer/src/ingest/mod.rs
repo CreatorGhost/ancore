@@ -1,4 +1,5 @@
 pub mod backfill;
+pub mod backoff;
 pub mod checkpoint;
 pub mod dead_letter;
 pub mod postgres_sink;
@@ -8,6 +9,7 @@ pub mod source;
 pub mod worker;
 
 pub use backfill::{BackfillCommand, BackfillConfig, BackfillStats};
+pub use backoff::{apply_jitter, backoff_delay, IngestBackoff, MAX_INGEST_BACKOFF};
 pub use checkpoint::{Checkpoint, CheckpointStore, MemoryCheckpointStore, PostgresCheckpointStore};
 pub use dead_letter::{
     reprocess_dead_letters, DeadLetterRecord, DeadLetterStore, MemoryDeadLetterStore,

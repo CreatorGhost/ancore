@@ -264,13 +264,22 @@ async fn main() -> anyhow::Result<()> {
             .bootstrap_from_store()
             .await?;
 
+            // Sleep after each run (never back-to-back after a slow run) and back
+            // off exponentially while runs keep failing (issue #1959).
+            let mut backoff = ancore_indexer::ingest::IngestBackoff::new(
+                std::time::Duration::from_secs(poll_interval_secs),
+                ancore_indexer::ingest::MAX_INGEST_BACKOFF,
+            );
             tokio::spawn(async move {
-                let mut interval =
-                    tokio::time::interval(std::time::Duration::from_secs(poll_interval_secs));
                 loop {
-                    interval.tick().await;
-                    match worker.run_once().await {
+                    let delay = match worker.run_once().await {
                         Ok(stats) => {
+                            if backoff.consecutive_failures() > 0 {
+                                tracing::info!(
+                                    failed_attempts = backoff.consecutive_failures(),
+                                    "ingest recovered"
+                                );
+                            }
                             if stats.fetched > 0 {
                                 tracing::info!(
                                     fetched = stats.fetched,
@@ -282,11 +291,25 @@ async fn main() -> anyhow::Result<()> {
                                     "ingest batch complete"
                                 );
                             }
+                            backoff.on_success()
                         }
                         Err(err) => {
-                            tracing::error!(error = %err, "ingest batch failed, will retry next tick");
+                            let entropy = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| u64::from(d.subsec_nanos()))
+                                .unwrap_or(0);
+                            let delay =
+                                ancore_indexer::ingest::apply_jitter(backoff.on_failure(), entropy);
+                            tracing::warn!(
+                                error = %err,
+                                attempt = backoff.consecutive_failures(),
+                                next_retry_ms = delay.as_millis() as u64,
+                                "ingest batch failed, backing off"
+                            );
+                            delay
                         }
-                    }
+                    };
+                    tokio::time::sleep(delay).await;
                 }
             });
 
