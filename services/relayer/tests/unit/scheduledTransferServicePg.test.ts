@@ -41,7 +41,7 @@ function makeTransfer(overrides: Partial<ScheduledTransfer> = {}): ScheduledTran
 }
 
 function makeAsyncStore(transfers: ScheduledTransfer[]): jest.Mocked<PgScheduledTransferStore> {
-  return {
+  const store = {
     create: jest.fn().mockResolvedValue(transfers[0]),
     listByAccount: jest.fn().mockResolvedValue(transfers),
     getByIdForCaller: jest
@@ -56,10 +56,30 @@ function makeAsyncStore(transfers: ScheduledTransfer[]): jest.Mocked<PgScheduled
     listDue: jest.fn().mockResolvedValue(transfers.filter((t) => t.status === 'active')),
     tryAcquireProcessing: jest.fn().mockResolvedValue(true),
     releaseProcessing: jest.fn().mockResolvedValue(undefined),
-    appendExecution: jest.fn().mockResolvedValue(undefined),
+    appendExecution: jest
+      .fn()
+      .mockImplementation((log: ScheduledTransferExecutionLog) =>
+        Promise.resolve({ ...log, id: 'exec-1' })
+      ),
     listExecutions: jest.fn().mockResolvedValue([]),
+    hasPendingExecution: jest.fn().mockResolvedValue(false),
+    // Mirrors the real store: the schedule update runs inside the finalize transaction.
+    finalizeExecution: jest
+      .fn()
+      .mockImplementation(
+        async (
+          _executionId: string,
+          transferId: string,
+          _result: unknown,
+          patch?: Parameters<PgScheduledTransferStore['updateAfterExecution']>[1]
+        ) => {
+          if (patch) await store.updateAfterExecution(transferId, patch);
+          return undefined;
+        }
+      ),
     recordFailureNotification: jest.fn().mockResolvedValue(undefined),
   } as unknown as jest.Mocked<PgScheduledTransferStore>;
+  return store;
 }
 
 function makeRelayService(success: boolean): RelayServiceContract {

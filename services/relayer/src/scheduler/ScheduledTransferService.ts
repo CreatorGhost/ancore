@@ -94,8 +94,9 @@ export class ScheduledTransferService {
       }
 
       try {
-        await this.executeTransfer(transfer, now);
-        processed++;
+        if (await this.executeTransfer(transfer, now)) {
+          processed++;
+        }
       } catch (err) {
         // A single transfer must not abort the whole scheduler pass; otherwise
         // one persistently failing transfer blocks every later due transfer.
@@ -115,7 +116,26 @@ export class ScheduledTransferService {
     return processed;
   }
 
-  private async executeTransfer(transfer: ScheduledTransfer, now: Date): Promise<void> {
+  /**
+   * Execute one due transfer.
+   *
+   * A `pending` execution row carrying the nonce is written before the relay.
+   * After the relay, the row is finalized and the schedule advanced in one
+   * store transaction. If that bookkeeping fails, the row stays pending and
+   * later ticks skip the transfer instead of relaying it again with the next
+   * nonce (which the chain would accept as a second transfer).
+   *
+   * Returns false when the transfer was skipped because of a pending row.
+   */
+  private async executeTransfer(transfer: ScheduledTransfer, now: Date): Promise<boolean> {
+    if (await this.store.hasPendingExecution(transfer.id)) {
+      rootLogger.warn(
+        { scheduledTransferId: transfer.id, reason: 'pending_execution' },
+        'scheduled transfer has an unfinished execution; skipping to avoid a duplicate relay'
+      );
+      return false;
+    }
+
     const approvedNonce = transfer.relayPayload.nonce;
     const priorExecutions = await this.store.listExecutions(transfer.id);
     const nonce = approvedNonce + priorExecutions.length;
@@ -126,40 +146,55 @@ export class ScheduledTransferService {
       signature: transfer.relayPayload.signature,
       nonce,
     };
-
-    const response = await this.relayService.executeRelay(
-      relayRequest,
-      nonce === approvedNonce ? undefined : { signedNonce: approvedNonce }
-    );
     const executedAt = now.toISOString();
 
-    const log: ScheduledTransferExecutionLog = {
+    const pending = await this.store.appendExecution({
       id: randomUUID(),
       scheduledTransferId: transfer.id,
       executedAt,
-      outcome: response.success ? 'success' : 'failed',
+      outcome: 'pending',
+      nonce,
+    });
+
+    let response: Awaited<ReturnType<RelayServiceContract['executeRelay']>>;
+    try {
+      response = await this.relayService.executeRelay(
+        relayRequest,
+        nonce === approvedNonce ? undefined : { signedNonce: approvedNonce }
+      );
+    } catch (err) {
+      // executeRelay reports submission errors in its response; a throw comes
+      // from validation or nonce tracking before anything reaches the chain,
+      // so the attempt can be closed as failed and retried on a later tick.
+      await this.store.finalizeExecution(pending.id, transfer.id, {
+        outcome: 'failed',
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+
+    const result = {
+      outcome: response.success ? ('success' as const) : ('failed' as const),
       transactionId: response.transactionId,
       error: response.error?.message,
     };
-
-    await this.store.appendExecution(log);
 
     if (!response.success) {
       const consecutiveFailures = transfer.consecutiveFailures + 1;
 
       if (transfer.frequency === 'once') {
-        await this.store.updateAfterExecution(transfer.id, {
+        await this.store.finalizeExecution(pending.id, transfer.id, result, {
           status: 'failed',
           nextRunAt: transfer.nextRunAt,
           lastExecutionAt: executedAt,
           consecutiveFailures,
           failureReason: response.error?.message,
         });
-        return;
+        return true;
       }
 
       if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        await this.store.updateAfterExecution(transfer.id, {
+        await this.store.finalizeExecution(pending.id, transfer.id, result, {
           status: 'failed',
           nextRunAt: transfer.nextRunAt,
           lastExecutionAt: executedAt,
@@ -181,10 +216,10 @@ export class ScheduledTransferService {
             })
             .catch(() => {});
         }
-        return;
+        return true;
       }
 
-      await this.store.updateAfterExecution(transfer.id, {
+      await this.store.finalizeExecution(pending.id, transfer.id, result, {
         status: 'active',
         nextRunAt: nextRetryAfter(consecutiveFailures - 1, now),
         lastExecutionAt: executedAt,
@@ -203,7 +238,7 @@ export class ScheduledTransferService {
           })
           .catch(() => {});
       }
-      return;
+      return true;
     }
 
     const nextRunAt = computeNextRunAt(
@@ -212,20 +247,24 @@ export class ScheduledTransferService {
       transfer.endAt ? new Date(transfer.endAt) : undefined
     );
 
-    if (nextRunAt) {
-      await this.store.updateAfterExecution(transfer.id, {
-        status: 'active',
-        nextRunAt: nextRunAt.toISOString(),
-        lastExecutionAt: executedAt,
-        consecutiveFailures: 0,
-      });
-    } else {
-      await this.store.updateAfterExecution(transfer.id, {
-        status: 'completed',
-        nextRunAt: transfer.nextRunAt,
-        lastExecutionAt: executedAt,
-        consecutiveFailures: 0,
-      });
-    }
+    await this.store.finalizeExecution(
+      pending.id,
+      transfer.id,
+      result,
+      nextRunAt
+        ? {
+            status: 'active',
+            nextRunAt: nextRunAt.toISOString(),
+            lastExecutionAt: executedAt,
+            consecutiveFailures: 0,
+          }
+        : {
+            status: 'completed',
+            nextRunAt: transfer.nextRunAt,
+            lastExecutionAt: executedAt,
+            consecutiveFailures: 0,
+          }
+    );
+    return true;
   }
 }

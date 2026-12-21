@@ -8,6 +8,16 @@ import type {
 
 export const SCHEDULED_TRANSFER_LEASE_MS = 60_000;
 
+export type ScheduleUpdatePatch = Pick<
+  ScheduledTransfer,
+  'status' | 'nextRunAt' | 'lastExecutionAt' | 'consecutiveFailures' | 'failureReason'
+>;
+
+export type ExecutionResult = Pick<
+  ScheduledTransferExecutionLog,
+  'outcome' | 'transactionId' | 'error'
+>;
+
 /**
  * In-memory store for scheduled transfers and execution logs.
  * Designed to be swapped for a persistent backend when ready.
@@ -108,13 +118,7 @@ export class ScheduledTransferStore {
     return updated;
   }
 
-  updateAfterExecution(
-    id: string,
-    patch: Pick<
-      ScheduledTransfer,
-      'status' | 'nextRunAt' | 'lastExecutionAt' | 'consecutiveFailures' | 'failureReason'
-    >
-  ): ScheduledTransfer | undefined {
+  updateAfterExecution(id: string, patch: ScheduleUpdatePatch): ScheduledTransfer | undefined {
     const transfer = this.transfers.get(id);
     if (!transfer) return undefined;
 
@@ -141,6 +145,36 @@ export class ScheduledTransferStore {
     existing.unshift(log);
     this.executions.set(log.scheduledTransferId, existing);
     return log;
+  }
+
+  hasPendingExecution(scheduledTransferId: string): boolean {
+    return (this.executions.get(scheduledTransferId) ?? []).some(
+      (log) => log.outcome === 'pending'
+    );
+  }
+
+  /**
+   * Finalize a pending execution row and, when given, apply the schedule
+   * update. Both changes land together: if the schedule update throws, the
+   * execution row stays pending.
+   */
+  finalizeExecution(
+    executionId: string,
+    scheduledTransferId: string,
+    result: ExecutionResult,
+    patch?: ScheduleUpdatePatch
+  ): ScheduledTransferExecutionLog | undefined {
+    const logs = this.executions.get(scheduledTransferId) ?? [];
+    const index = logs.findIndex((log) => log.id === executionId);
+    if (index === -1) return undefined;
+
+    if (patch) {
+      this.updateAfterExecution(scheduledTransferId, patch);
+    }
+
+    const finalized: ScheduledTransferExecutionLog = { ...logs[index], ...result };
+    logs[index] = finalized;
+    return finalized;
   }
 
   listExecutions(scheduledTransferId: string): ScheduledTransferExecutionLog[] {

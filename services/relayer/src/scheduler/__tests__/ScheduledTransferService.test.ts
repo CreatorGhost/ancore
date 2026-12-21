@@ -159,4 +159,108 @@ describe('ScheduledTransferService execution safeguards', () => {
     expect(executions[0].outcome).toBe('success');
     expect(executions[0].transactionId).toBe('tx-once');
   });
+
+  it('does not re-execute a successful relay when post-relay bookkeeping fails', async () => {
+    const store = new ScheduledTransferStore();
+    const relayService = {
+      executeRelay: jest.fn().mockResolvedValue({
+        success: true,
+        transactionId: 'tx-1',
+        gasUsed: 100,
+      }),
+    };
+    const service = new ScheduledTransferService(store, relayService as never);
+    const start = new Date('2026-01-01T00:00:00.000Z');
+    const transfer = await service.create(validBody(start.toISOString()), 'caller-a');
+
+    const update = jest.spyOn(store, 'updateAfterExecution').mockImplementationOnce(() => {
+      throw new Error('db unavailable');
+    });
+
+    // Tick 1: relay succeeds, schedule update rejects (caught per transfer).
+    expect(await service.processDueTransfers(start)).toBe(0);
+    // Tick 2: transfer still looks due, but the pending row blocks a second relay.
+    expect(await service.processDueTransfers(new Date(start.getTime() + 1_000))).toBe(0);
+
+    expect(relayService.executeRelay).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    const executions = await service.listExecutions(transfer.id, 'caller-a');
+    expect(executions).toHaveLength(1);
+    expect(executions[0].outcome).toBe('pending');
+    expect(executions[0].nonce).toBe(1);
+    // The schedule was not advanced, and the execution row was not finalized:
+    // both changes rolled back together.
+    expect(store.getById(transfer.id)?.nextRunAt).toBe(start.toISOString());
+    expect(store.getById(transfer.id)?.lastExecutionAt).toBeUndefined();
+  });
+
+  it('skips a transfer that has a pending execution left over from a restart', async () => {
+    const store = new ScheduledTransferStore();
+    const relayService = {
+      executeRelay: jest.fn().mockResolvedValue({ success: true, transactionId: 'tx', gasUsed: 0 }),
+    };
+    const service = new ScheduledTransferService(store, relayService as never);
+    const start = new Date('2026-01-01T00:00:00.000Z');
+    const transfer = await service.create(validBody(start.toISOString()), 'caller-a');
+    store.appendExecution({
+      id: 'left-over',
+      scheduledTransferId: transfer.id,
+      executedAt: start.toISOString(),
+      outcome: 'pending',
+      nonce: 1,
+    });
+
+    expect(await service.processDueTransfers(start)).toBe(0);
+    expect(relayService.executeRelay).not.toHaveBeenCalled();
+    expect(store.isProcessing(transfer.id)).toBe(false);
+  });
+
+  it('writes the pending row with its nonce before relaying and finalizes it after', async () => {
+    const store = new ScheduledTransferStore();
+    let transferId = '';
+    let seenAtRelay: string[] = [];
+    const relayService = {
+      executeRelay: jest.fn().mockImplementation(async () => {
+        seenAtRelay = store.listExecutions(transferId).map((log) => `${log.outcome}:${log.nonce}`);
+        return { success: true, transactionId: 'tx-2', gasUsed: 0 };
+      }),
+    };
+    const service = new ScheduledTransferService(store, relayService as never);
+    const start = new Date('2026-01-01T00:00:00.000Z');
+    const transfer = await service.create(validBody(start.toISOString()), 'caller-a');
+    transferId = transfer.id;
+
+    expect(await service.processDueTransfers(start)).toBe(1);
+
+    expect(seenAtRelay).toEqual(['pending:1']);
+    const executions = await service.listExecutions(transfer.id, 'caller-a');
+    expect(executions).toHaveLength(1);
+    expect(executions[0]).toMatchObject({ outcome: 'success', transactionId: 'tx-2', nonce: 1 });
+    expect(store.hasPendingExecution(transfer.id)).toBe(false);
+    expect(store.getById(transfer.id)?.nextRunAt).toBe('2026-01-02T00:00:00.000Z');
+  });
+
+  it('closes the pending row as failed when executeRelay throws before submission', async () => {
+    const store = new ScheduledTransferStore();
+    const relayService = {
+      executeRelay: jest
+        .fn()
+        .mockRejectedValueOnce(new Error('nonce store down'))
+        .mockResolvedValueOnce({ success: true, transactionId: 'tx-3', gasUsed: 0 }),
+    };
+    const service = new ScheduledTransferService(store, relayService as never);
+    const start = new Date('2026-01-01T00:00:00.000Z');
+    const transfer = await service.create(validBody(start.toISOString()), 'caller-a');
+
+    expect(await service.processDueTransfers(start)).toBe(0);
+    expect(store.hasPendingExecution(transfer.id)).toBe(false);
+    expect((await service.listExecutions(transfer.id, 'caller-a'))[0]).toMatchObject({
+      outcome: 'failed',
+      error: 'nonce store down',
+    });
+
+    // The transfer is retried on the next tick.
+    expect(await service.processDueTransfers(start)).toBe(1);
+    expect(relayService.executeRelay).toHaveBeenCalledTimes(2);
+  });
 });

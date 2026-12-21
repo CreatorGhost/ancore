@@ -84,7 +84,14 @@ export interface ScheduledTransferExecutionLog {
   id: string;
   scheduledTransferId: string;
   executedAt: string;
-  outcome: 'success' | 'failed';
+  /**
+   * `pending` is written before the relay call and finalized afterwards. A
+   * pending row that is never finalized means the relay may already have
+   * reached the chain, so the transfer must not be re-executed automatically.
+   */
+  outcome: 'pending' | 'success' | 'failed';
+  /** Nonce used for this execution attempt. */
+  nonce?: number;
   transactionId?: string;
   error?: string;
 }
