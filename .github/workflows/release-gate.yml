@@ -1,9 +1,20 @@
 name: Release Gate
 
+# Tag pushes run this gate through release.yml (workflow_call), so publishing
+# can wait for it. It no longer listens to tag pushes itself: that ran a second,
+# parallel copy that could not stop a publish (#1986).
 on:
-  push:
-    tags:
-      - 'v*.*.*'
+  workflow_call:
+    inputs:
+      override_reason:
+        description: 'Manual override reason (required when bypassing a failed gate)'
+        required: false
+        type: string
+        default: ''
+    outputs:
+      approved:
+        description: "'true' when every gate passed, or a gate failed and an override reason was given"
+        value: ${{ jobs.gate-summary.outputs.approved }}
   workflow_dispatch:
     inputs:
       override_reason:
@@ -377,6 +388,8 @@ jobs:
       - gate-version-consistency
     runs-on: ubuntu-latest
     if: always()
+    outputs:
+      approved: ${{ steps.summary.outputs.approved }}
     steps:
       - uses: actions/checkout@v7
 
@@ -393,7 +406,7 @@ jobs:
           REF: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
           ACTOR: ${{ github.actor }}
-          OVERRIDE: ${{ github.event.inputs.override_reason }}
+          OVERRIDE: ${{ inputs.override_reason }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PYEOF'
@@ -487,8 +500,12 @@ jobs:
           with open(os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null"), "a") as f:
               f.write(report)
 
+          approved = all_pass or bool(override)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"approved={'true' if approved else 'false'}\n")
+
           # Fail the job if gates failed and no override
-          if not all_pass and not override:
+          if not approved:
               raise SystemExit(1)
           PYEOF
 

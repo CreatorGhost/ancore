@@ -49,13 +49,13 @@ git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-Pushing the tag triggers the `Release Gate` workflow automatically.
+Pushing the tag triggers the `Release` workflow, which runs the release gate first. npm publish and the GitHub release wait for the gate and are skipped when it fails.
 
 ---
 
 ## 3. Monitoring the gate
 
-1. Navigate to **Actions → Release Gate** in the GitHub UI.
+1. Navigate to **Actions → Release** in the GitHub UI and open the `Release Gate` job.
 2. Each gate job runs in parallel. The `Release Gate Summary` job collects results.
 3. A summary report is written to the GitHub Actions step summary and uploaded as an artifact.
 
@@ -79,7 +79,7 @@ Manual overrides are reserved for critical hotfixes where waiting for a full gat
 
 - Minimum **2 members** of `@ancore/core-team` must approve.
 - For security-gate failures, **1 member** of `@ancore/security-team` must also approve.
-- Re-run the `Release Gate` workflow via `workflow_dispatch` with an `override_reason`.
+- Re-run the `Release` workflow via `workflow_dispatch` on the tag with an `override_reason`. `release.yml` runs the gate itself, and npm publish and the GitHub release only run when the gate passes or an override reason is given. Running `Release Gate` on its own only produces a report; it does not publish.
 - Record the override in `docs/release/checklist.md` under **Override Log**.
 
 ---

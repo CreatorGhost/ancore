@@ -71,6 +71,17 @@ jobs:
         run: ${{ steps.get_actionlint.outputs.executable }} -color
         shell: bash
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      # npm publish and the GitHub release must wait for the release gate (#1986).
+      - name: Check release workflow waits for the release gate
+        run: |
+          python -m pip install --quiet pyyaml==6.0.2
+          python scripts/ci/check-release-gate.py --self-test
+          python scripts/ci/check-release-gate.py
+
   audit:
     name: Dependency Audit
     runs-on: ubuntu-latest

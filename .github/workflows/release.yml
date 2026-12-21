@@ -16,6 +16,10 @@ on:
         description: 'Tag to roll back to (leave blank for normal run)'
         required: false
         default: ''
+      override_reason:
+        description: 'Release gate override reason (only when bypassing a failed gate, see docs/release/runbook.md)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -25,6 +29,19 @@ env:
   DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
 
 jobs:
+  # ── Release gate ─────────────────────────────────────────────────────────
+  # Runs release-gate.yml as part of this workflow. Publishing to npm and the
+  # GitHub release both wait for its verdict, so a failing gate blocks them
+  # instead of racing them (#1986).
+  release-gate:
+    name: Release Gate
+    uses: ./.github/workflows/release-gate.yml
+    permissions:
+      contents: write
+      checks: write
+    with:
+      override_reason: ${{ github.event.inputs.override_reason || '' }}
+
   # ── Dry-run gate ─────────────────────────────────────────────────────────
   dry-run:
     name: Dry-Run Gate
@@ -70,7 +87,13 @@ jobs:
   # ── Build Node packages ──────────────────────────────────────────────────
   build:
     name: Build Release
-    needs: dry-run
+    needs: [dry-run, release-gate]
+    # The gate's job result is 'failure' when a gate failed but an override was
+    # given, so check its verdict instead of relying on the default success().
+    if: |
+      !cancelled() &&
+      needs.dry-run.result == 'success' &&
+      needs.release-gate.outputs.approved == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -157,9 +180,14 @@ jobs:
   # ── Create GitHub release ────────────────────────────────────────────────
   github-release:
     name: Create GitHub Release
-    needs: [build, contracts]
+    needs: [release-gate, build, contracts]
     runs-on: ubuntu-latest
-    if: (github.event.inputs.dry_run || 'false') == 'false'
+    if: |
+      !cancelled() &&
+      needs.release-gate.outputs.approved == 'true' &&
+      needs.build.result == 'success' &&
+      needs.contracts.result == 'success' &&
+      (github.event.inputs.dry_run || 'false') == 'false'
     steps:
       - uses: actions/checkout@v7
         with:
